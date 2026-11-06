@@ -339,7 +339,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     workers = max(1, args.workers)
     pending = iter(todo)
     inflight: dict[Future, DocSpec] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         while True:
             # never start more than --limit new docs (a failure frees its slot, as before)
             while len(inflight) < workers and (
@@ -368,6 +369,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                     continue
                 written += 1
                 print(f"wrote {path}")
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
     print(f"done: {written} written, {failures} failed, {len(jobs) - len(todo)} already present")
     if failures:
         raise SystemExit(1)  # the count is in the done: line above

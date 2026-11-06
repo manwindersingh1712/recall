@@ -1,8 +1,11 @@
 """CLIClient and backend selection, offline: subprocess.run is always faked."""
 
+import json
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 import yaml
@@ -13,17 +16,43 @@ from scripts.claude_cli import CLIClient, CLIError
 REPO = Path(__file__).resolve().parents[1]
 
 
-class FakeRun:
-    def __init__(self, *results):
-        self.results = list(results)
-        self.calls = []
+class FakePopen:
+    """Stands in for subprocess.Popen; results are queued per call."""
 
-    def __call__(self, argv, **kw):
-        self.calls.append((argv, kw))
-        r = self.results.pop(0)
-        if isinstance(r, Exception):
-            raise r
-        return r
+    calls: ClassVar[list] = []
+    results: ClassVar[list] = []
+    killed: ClassVar[list] = []
+
+    def __init__(self, argv, **kw):
+        FakePopen.calls.append((argv, kw))
+        self.pid = 4242
+        self.r = FakePopen.results.pop(0)
+        self.returncode = getattr(self.r, "returncode", None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def communicate(self, inp=None, timeout=None):
+        self.inp, self.timeout = inp, timeout
+        FakePopen.calls[-1][1]["_input"] = inp
+        FakePopen.calls[-1][1]["_timeout"] = timeout
+        if isinstance(self.r, BaseException):
+            if timeout is None:
+                return "", ""
+            raise self.r
+        return self.r.stdout, self.r.stderr
+
+
+def fake_popen(monkeypatch, *results):
+    FakePopen.calls, FakePopen.results, FakePopen.killed = [], list(results), []
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(
+        "scripts.claude_cli.os.killpg", lambda pid, sig: FakePopen.killed.append(pid)
+    )
+    return FakePopen
 
 
 def done(out="hello", code=0):
@@ -41,8 +70,7 @@ def create(client):
 
 
 def test_success_returns_text_block(monkeypatch):
-    run = FakeRun(done("  the body \n"))
-    monkeypatch.setattr(subprocess, "run", run)
+    run = fake_popen(monkeypatch, done("  the body \n"))
     resp = create(CLIClient())
     assert resp.stop_reason == "end_turn"
     assert [(b.type, b.text) for b in resp.content] == [("text", "the body")]
@@ -52,42 +80,43 @@ def test_success_returns_text_block(monkeypatch):
     assert argv[argv.index("--tools") + 1] == ""
     assert "--no-session-persistence" in argv and "--bare" not in argv
     assert argv[argv.index("--system-prompt") + 1] == "SYS"
-    assert kw["input"] == "USER" and kw["timeout"] == 120
-    assert not kw.get("shell")
+    for flag in ("--strict-mcp-config", "--disable-slash-commands"):
+        assert flag in argv
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert kw["_input"] == "USER" and kw["_timeout"] == 120
+    assert not kw.get("shell") and kw["start_new_session"] is True
     cwd = Path(kw["cwd"]).resolve()
     assert cwd != REPO and REPO not in cwd.parents
 
 
 def test_nonzero_exit_retries_once_then_raises(monkeypatch):
-    run = FakeRun(done(code=1), done(code=1))
-    monkeypatch.setattr(subprocess, "run", run)
+    run = fake_popen(monkeypatch, done(code=1), done(code=1))
     with pytest.raises(CLIError):
         create(CLIClient())
     assert len(run.calls) == 2
 
 
 def test_retry_can_recover(monkeypatch):
-    run = FakeRun(subprocess.TimeoutExpired("claude", 120), done("ok"))
-    monkeypatch.setattr(subprocess, "run", run)
+    run = fake_popen(monkeypatch, subprocess.TimeoutExpired("claude", 120), done("ok"))
     assert create(CLIClient()).content[0].text == "ok"
+    assert run.killed == [4242]  # the timed-out process group was killed
 
 
 def test_timeout_twice_raises(monkeypatch):
     t = subprocess.TimeoutExpired("claude", 120)
-    monkeypatch.setattr(subprocess, "run", FakeRun(t, t))
+    fake_popen(monkeypatch, t, t)
     with pytest.raises(CLIError):
         create(CLIClient())
 
 
 def test_empty_stdout_raises(monkeypatch):
-    monkeypatch.setattr(subprocess, "run", FakeRun(done("  \n"), done("")))
+    fake_popen(monkeypatch, done("  \n"), done(""))
     with pytest.raises(CLIError):
         create(CLIClient())
 
 
 def test_unknown_model_passes_through(monkeypatch):
-    run = FakeRun(done())
-    monkeypatch.setattr(subprocess, "run", run)
+    run = fake_popen(monkeypatch, done())
     CLIClient().messages.create(
         model="claude-opus-4-8",
         max_tokens=1,
@@ -95,6 +124,31 @@ def test_unknown_model_passes_through(monkeypatch):
         messages=[{"role": "user", "content": "u"}],
     )
     assert run.calls[0][0][run.calls[0][0].index("--model") + 1] == "opus"
+
+
+def test_missing_binary_fails_fast_without_retry(monkeypatch):
+    run = fake_popen(monkeypatch, FileNotFoundError("claude"))
+    # FileNotFoundError is raised at spawn time, not from communicate
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("claude"))
+    )
+    with pytest.raises(CLIError, match="not found"):
+        create(CLIClient())
+    assert run.calls == []
+
+
+def test_ask_skips_candidate_on_cli_error():
+    class Boom:
+        messages = None
+
+        def __init__(self):
+            self.messages = self
+
+        def create(self, **kw):
+            raise CLIError("down")
+
+    need = draft_questions.Need(SimpleNamespace(body="doc body"), "must")
+    assert draft_questions._ask(Boom(), need, None) is None
 
 
 @pytest.mark.parametrize("script", [generate_corpus, draft_questions])
@@ -127,9 +181,6 @@ class OkClient:
 
 def _body(prompt):
     # include every fact value so the required-fact check passes
-    import json
-    import re
-
     facts = json.loads(re.search(r"<facts>\n(.*?)\n</facts>", prompt, re.DOTALL).group(1))
     return "Body. " + " ".join(str(v) for v in facts.values())
 
@@ -140,12 +191,15 @@ WORLD = yaml.safe_load((REPO / "eval/world.yaml").read_text())
 def test_workers_write_all_and_failure_does_not_abort(tmp_path, monkeypatch, capsys):
     jobs = generate_corpus.build_jobs(WORLD, 12)
     bad = jobs[3]
-    marker = bad.facts.get("title") or bad.title
-    client = OkClient(fail_on=None)
+    client = OkClient()
     orig = client.create
 
     def create_(**kw):
-        if bad.source_ref in kw["messages"][0]["content"] or marker in kw["messages"][0]["content"]:
+        prompt = kw["messages"][0]["content"]
+        if (
+            json.loads(re.search(r"<facts>\n(.*?)\n</facts>", prompt, re.DOTALL).group(1))
+            == bad.facts
+        ):
             raise CLIError("claude exploded")
         return orig(**kw)
 
@@ -154,11 +208,10 @@ def test_workers_write_all_and_failure_does_not_abort(tmp_path, monkeypatch, cap
     with pytest.raises(SystemExit) as exc:
         generate_corpus.main(["--target", "12", "--workers", "4", "--out", str(tmp_path)])
     assert exc.value.code == 1
-    written = len(list(tmp_path.rglob("*.md")))
-    assert 0 < written < 12
+    assert len(list(tmp_path.rglob("*.md"))) == 11
     assert not list(tmp_path.rglob("*.tmp"))
     err = capsys.readouterr()
-    assert "FAILED" in err.err and "done:" in err.out
+    assert err.err.count("FAILED") == 1 and "11 written, 1 failed" in err.out
 
 
 def test_workers_all_succeed_and_limit(tmp_path, monkeypatch):

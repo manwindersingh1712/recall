@@ -8,6 +8,8 @@ and are ignored.
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -30,6 +32,29 @@ def _alias(model: str) -> str:
     return model
 
 
+def _run(argv: list[str], user: str, cwd: str) -> subprocess.CompletedProcess[str]:
+    """Popen in its own session so a timeout can kill the whole process group."""
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        start_new_session=True,
+    ) as proc:
+        try:
+            out, err = proc.communicate(user, timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 class _Messages:
     def create(
         self,
@@ -48,6 +73,10 @@ class _Messages:
             "--tools",
             "",
             "--no-session-persistence",
+            "--strict-mcp-config",  # no --mcp-config given, so no MCP servers
+            "--disable-slash-commands",  # no skills
+            "--setting-sources",
+            "",  # no user/project/local settings, hooks or plugins
             "--system-prompt",
             system,
         ]
@@ -56,15 +85,9 @@ class _Messages:
             # a scratch cwd keeps any project CLAUDE.md / repo context out of the prompt
             with tempfile.TemporaryDirectory(prefix="claude-cli-") as cwd:
                 try:
-                    proc = subprocess.run(
-                        argv,
-                        input=user,
-                        capture_output=True,
-                        text=True,
-                        timeout=TIMEOUT_S,
-                        cwd=cwd,
-                        check=False,
-                    )
+                    proc = _run(argv, user, cwd)
+                except FileNotFoundError as exc:
+                    raise CLIError(f"claude CLI not found on PATH: {exc}") from exc
                 except (subprocess.TimeoutExpired, OSError) as exc:
                     last = f"{type(exc).__name__}: {exc}"
                     continue
