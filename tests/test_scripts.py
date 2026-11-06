@@ -480,3 +480,157 @@ def test_render_requires_facts_in_normalized_body(junk):
     client = ScriptedClient(f"Intro.\n{hidden}", good)
     assert render(spec, client) == good
     assert len(client.calls) == 2
+
+
+# --- phrase cache / shortfall ------------------------------------------------------------
+
+
+def _counts(path: Path) -> Counter:
+    return Counter(json.loads(ln)["type"] for ln in path.read_text().splitlines())
+
+
+def test_full_cache_makes_zero_model_calls(tmp_path):
+    cache = tmp_path / "cache.json"
+    first = FakeQuestionClient()
+    draft(
+        WORLD, corpus_dir=FIXTURE_CORPUS, client=first, out=tmp_path / "a.jsonl", cache_path=cache
+    )
+    assert first.calls
+    second = FakeQuestionClient()
+    draft(
+        WORLD, corpus_dir=FIXTURE_CORPUS, client=second, out=tmp_path / "b.jsonl", cache_path=cache
+    )
+    assert second.calls == []
+    assert (tmp_path / "a.jsonl").read_text() == (tmp_path / "b.jsonl").read_text()
+
+
+def test_negative_cache_does_not_reask(tmp_path):
+    _write_corpus_doc(tmp_path, "job_post", "jp-a", "Pay is 30-40 LPA for this role.")
+    corpus = draft_questions._Corpus(tmp_path)
+    need = _need(corpus, "jp-a", "30-40")
+    cache = draft_questions.PhraseCache(tmp_path / "c.json")
+    bad = _phrase_reply("not in the document 30-40")
+    client = ScriptedClient(bad, bad)
+    assert draft_questions._phrase(client, need, corpus, cache=cache) is None
+    assert len(client.calls) == 2
+    reloaded = draft_questions.PhraseCache(tmp_path / "c.json")
+    again = ScriptedClient()
+    assert draft_questions._phrase(again, need, corpus, cache=reloaded) is None
+    assert again.calls == []
+
+
+def test_transient_errors_are_not_cached(tmp_path):
+    _write_corpus_doc(tmp_path, "job_post", "jp-a", "Pay is 30-40 LPA for this role.")
+    corpus = draft_questions._Corpus(tmp_path)
+    need = _need(corpus, "jp-a", "30-40")
+    cache = draft_questions.PhraseCache(tmp_path / "c.json")
+    boom = anthropic.APIConnectionError(request=httpx2.Request("POST", "https://example.invalid"))
+    assert draft_questions._phrase(ScriptedClient(boom), need, corpus, cache=cache) is None
+    ok = ScriptedClient(_phrase_reply("Pay is 30-40 LPA for this role."))
+    assert draft_questions._phrase(ok, need, corpus, cache=cache)
+    assert len(ok.calls) == 1
+
+
+def test_edited_corpus_doc_misses_cache(tmp_path):
+    _write_corpus_doc(tmp_path, "job_post", "jp-a", "Pay is 30-40 LPA for this role.")
+    _write_corpus_doc(tmp_path, "job_post", "jp-b", "Something else entirely.")
+    cache = draft_questions.PhraseCache(tmp_path / "c.json")
+    reply = _phrase_reply("Pay is 30-40 LPA for this role.")
+    corpus = draft_questions._Corpus(tmp_path)
+    assert draft_questions._phrase(
+        ScriptedClient(reply), _need(corpus, "jp-a", "30-40"), corpus, cache=cache
+    )
+    # editing a *different* doc also invalidates: uniqueness depends on the whole corpus
+    _write_corpus_doc(tmp_path, "job_post", "jp-b", "Pay is 30-40 LPA for this role. Extra.")
+    corpus = draft_questions._Corpus(tmp_path)
+    client = ScriptedClient(reply, reply)
+    assert (
+        draft_questions._phrase(client, _need(corpus, "jp-a", "30-40"), corpus, cache=cache) is None
+    )
+    assert client.calls
+
+
+def test_shortfall_raises_without_flag_and_keeps_cache(tmp_path):
+    cache = tmp_path / "c.json"
+    with pytest.raises(ValueError, match="candidates"):
+        draft(
+            WORLD,
+            corpus_dir=FIXTURE_CORPUS,
+            client=FakeQuestionClient(bad=True),
+            out=tmp_path / "q.jsonl",
+            cache_path=cache,
+        )
+    assert cache.exists() and json.loads(cache.read_text())
+
+
+class _OnlySingleFacts(FakeQuestionClient):
+    """Good phrases for the first N calls, then unverifiable ones."""
+
+    def __init__(self, good_calls: int):
+        super().__init__()
+        self.good_calls = good_calls
+
+    def create(self, **kwargs):
+        self.bad = len(self.calls) >= self.good_calls
+        return super().create(**kwargs)
+
+
+def test_allow_shortfall_writes_partial_and_reports(tmp_path, capsys):
+    out = draft(
+        WORLD,
+        corpus_dir=FIXTURE_CORPUS,
+        client=_OnlySingleFacts(good_calls=25),
+        out=tmp_path / "q.jsonl",
+        allow_shortfall=True,
+    )
+    counts = _counts(out)
+    quotas = {"single_fact": 20, "filter_semantic": 15, "multi_hop": 15}
+    assert any(counts[t] < n for t, n in quotas.items())
+    assert sum(counts.values()) > 0
+    err = capsys.readouterr().err
+    for qtype, n in quotas.items():
+        assert f"{qtype}: {counts[qtype]}/{n} verified" in err
+    assert f"total: {sum(counts.values())}/50 verified" in err
+
+
+def test_cache_survives_mid_run_exception(tmp_path):
+    class Dies(FakeQuestionClient):
+        def create(self, **kwargs):
+            if len(self.calls) == 5:
+                raise RuntimeError("ctrl-c")
+            return super().create(**kwargs)
+
+    cache = tmp_path / "c.json"
+    with pytest.raises(RuntimeError):
+        draft(
+            WORLD,
+            corpus_dir=FIXTURE_CORPUS,
+            client=Dies(),
+            out=tmp_path / "q.jsonl",
+            cache_path=cache,
+        )
+    assert len(json.loads(cache.read_text())) == 5
+    assert not (tmp_path / "q.jsonl").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_main_passes_cache_and_shortfall_flags(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_draft(world, **kw):
+        seen.update(kw)
+        kw["out"].write_text('{"type": "single_fact"}\n')
+        return kw["out"]
+
+    monkeypatch.setattr(draft_questions, "draft", fake_draft)
+    monkeypatch.setattr(draft_questions, "_make_client", lambda backend: object())
+    draft_questions.main(
+        [
+            "--out",
+            str(tmp_path / "q.jsonl"),
+            "--cache",
+            str(tmp_path / "c.json"),
+            "--allow-shortfall",
+        ]
+    )
+    assert seen["cache_path"] == tmp_path / "c.json" and seen["allow_shortfall"] is True

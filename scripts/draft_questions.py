@@ -11,9 +11,11 @@ gold doc/phrase and answer against the corpus before it becomes eval/questions.j
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -56,6 +58,49 @@ class Need:
     must_include: str
 
 
+class PhraseCache:
+    """Persistent phrase results: key -> accepted phrase, or None for a rejected (doc, fact).
+
+    Written atomically after every result so Ctrl-C or a crash loses nothing."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self.entries: dict[str, str | None] = {}
+        if path is not None and path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                self.entries = {k: v for k, v in loaded.items() if v is None or isinstance(v, str)}
+            except (OSError, ValueError, AttributeError):
+                print(f"warning: ignoring unreadable phrase cache {path}", file=sys.stderr)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.entries
+
+    def __getitem__(self, key: str) -> str | None:
+        return self.entries[key]
+
+    def put(self, key: str, phrase: str | None) -> None:
+        self.entries[key] = phrase
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.entries, sort_keys=True, indent=0), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+def _digest(*parts: str) -> str:
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _ref(d: RawDocument) -> str:
+    return d.source_ref
+
+
 def _norm(s: str) -> str:
     return " ".join(s.lower().split())
 
@@ -83,6 +128,10 @@ class _Corpus:
             ]
             for d in self.docs
         }
+        # Uniqueness depends on every doc, so any edit anywhere changes the signature.
+        self.signature = _digest(
+            *(x for d in sorted(self.docs, key=_ref) for x in (d.source_ref, d.body))
+        )
         self.reposted = {d.metadata["repost_of"] for d in self.docs if d.metadata.get("repost_of")}
 
     def post(self, role_id: str) -> RawDocument | None:
@@ -115,6 +164,7 @@ class _Corpus:
 
 
 def _ask(client: Any, need: Need, rejected: str | None) -> str | None:
+    """The model's phrase, or None when it gave no usable reply (error, refusal, bad JSON)."""
     prompt = (
         f"<must_include>\n{need.must_include}\n</must_include>\n"
         f"<document>\n{need.doc.body}\n</document>"
@@ -145,15 +195,41 @@ def _ask(client: Any, need: Need, rejected: str | None) -> str | None:
     return phrase.strip() if isinstance(phrase, str) else None
 
 
-def _phrase(client: Any, need: Need, corpus: _Corpus, attempts: int = 2) -> str | None:
+def _cache_key(need: Need, corpus: _Corpus) -> str:
+    return _digest(
+        need.doc.source_ref, need.must_include, need.doc.body, corpus.signature, MODEL, SYSTEM
+    )
+
+
+def _phrase(
+    client: Any,
+    need: Need,
+    corpus: _Corpus,
+    attempts: int = 2,
+    cache: PhraseCache | None = None,
+) -> str | None:
     """A supporting phrase for need.doc, accepted only if the eval's raw matching
     (`phrase.lower() in chunk_body.lower()`) finds it in an indexed chunk of that doc and in no
-    other corpus doc's normalized text."""
+    other corpus doc's normalized text. Accepted phrases and verification failures are cached;
+    model/transport failures are not."""
+    key = _cache_key(need, corpus)
+    if cache is not None and key in cache:
+        return cache[key]
+    result = _verified_phrase(client, need, corpus, attempts)
+    if cache is not None and result is not _UNAVAILABLE:
+        cache.put(key, result)  # type: ignore[arg-type]
+    return None if result is _UNAVAILABLE else result  # type: ignore[return-value]
+
+
+_UNAVAILABLE: Any = object()
+
+
+def _verified_phrase(client: Any, need: Need, corpus: _Corpus, attempts: int) -> Any:
     rejected = None
     for _ in range(attempts):
         phrase = _ask(client, need, rejected)
         if phrase is None:
-            return None
+            return _UNAVAILABLE
         banned = {_norm(need.doc.title), _norm(need.doc.company or "")}
         if (
             len(phrase) >= MIN_PHRASE
@@ -321,7 +397,13 @@ def _multi_hop(world: dict, c: _Corpus) -> list[Candidate]:
 
 
 def _realise(
-    client: Any, cands: list[Candidate], qtype: str, prefix: str, corpus: _Corpus
+    client: Any,
+    cands: list[Candidate],
+    qtype: str,
+    prefix: str,
+    corpus: _Corpus,
+    cache: PhraseCache | None = None,
+    allow_shortfall: bool = False,
 ) -> list[Question]:
     quota = QUOTAS[qtype]
     out: list[Question] = []
@@ -335,7 +417,7 @@ def _realise(
         tried += 1
         gold = []
         for need in needs:
-            phrase = _phrase(client, need, corpus)
+            phrase = _phrase(client, need, corpus, cache=cache)
             if phrase is None:
                 break
             gold.append(Gold(doc=need.doc.source_ref, contains=phrase))
@@ -350,7 +432,7 @@ def _realise(
                     answer=answer,
                 )
             )
-    if len(out) < quota:
+    if len(out) < quota and not allow_shortfall:
         raise ValueError(
             f"only {len(out)}/{quota} verified {qtype} questions from {len(cands)} candidates "
             f"({tried} tried); the corpus is too small or the model's phrases failed verification"
@@ -358,15 +440,31 @@ def _realise(
     return out
 
 
-def draft(world: dict, *, corpus_dir: Path, client: Any, out: Path) -> Path:
+def draft(
+    world: dict,
+    *,
+    corpus_dir: Path,
+    client: Any,
+    out: Path,
+    cache_path: Path | None = None,
+    allow_shortfall: bool = False,
+) -> Path:
     corpus = _Corpus(corpus_dir)
+    cache = PhraseCache(cache_path)
+    short: dict[str, int] = {}
     questions: list[Question] = []
     for qtype, prefix, build in (
         ("single_fact", "sf", _single_fact),
         ("filter_semantic", "fs", _filter_semantic),
         ("multi_hop", "mh", _multi_hop),
     ):
-        questions += _realise(client, build(world, corpus), qtype, prefix, corpus)
+        got = _realise(client, build(world, corpus), qtype, prefix, corpus, cache, allow_shortfall)
+        short[qtype] = len(got)
+        questions += got
+    if any(n < QUOTAS[t] for t, n in short.items()):
+        for qtype, n in short.items():
+            print(f"{qtype}: {n}/{QUOTAS[qtype]} verified", file=sys.stderr)
+        print(f"total: {len(questions)}/{sum(QUOTAS.values())} verified", file=sys.stderr)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("".join(q.model_dump_json() + "\n" for q in questions), encoding="utf-8")
     return out
@@ -394,10 +492,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         default="auto",
         help="auto: API if ANTHROPIC_API_KEY is set, else the claude CLI",
     )
+    ap.add_argument(
+        "--cache",
+        type=Path,
+        default=Path("eval/.phrase-cache.json"),
+        help="phrase cache (accepted and rejected); a rerun with an unchanged corpus is free",
+    )
+    ap.add_argument(
+        "--allow-shortfall",
+        action="store_true",
+        help="write the questions that verified when a type misses its quota (exit 0)",
+    )
     args = ap.parse_args(argv)
     client = _make_client(args.backend)
     world = yaml.safe_load(args.world.read_text())
-    path = draft(world, corpus_dir=args.corpus, client=client, out=args.out)
+    path = draft(
+        world,
+        corpus_dir=args.corpus,
+        client=client,
+        out=args.out,
+        cache_path=args.cache,
+        allow_shortfall=args.allow_shortfall,
+    )
     counts = Counter(json.loads(line)["type"] for line in path.read_text().splitlines())
     print(f"wrote {path}: {dict(counts)} -- verify every question by hand before use")
 

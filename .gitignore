@@ -20,3 +20,5 @@ eval/results/*.json
 .DS_Store
 .idea/
 .vscode/
+eval/.phrase-cache.json
+eval/.phrase-cache.json.tmp
