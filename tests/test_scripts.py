@@ -217,13 +217,13 @@ def test_main_without_api_key_fails_clearly(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     with pytest.raises(SystemExit) as exc:
-        generate_corpus.main(["--target", "5", "--out", str(tmp_path)])
+        generate_corpus.main(["--target", "5", "--backend", "api", "--out", str(tmp_path)])
     assert "ANTHROPIC_API_KEY" in str(exc.value)
 
 
 def test_main_limit_writes_only_new_files(tmp_path, monkeypatch):
     client = FakeClient()
-    monkeypatch.setattr(generate_corpus, "_make_client", lambda: client)
+    monkeypatch.setattr(generate_corpus, "_make_client", lambda backend="auto": client)
     generate_corpus.main(["--target", "30", "--limit", "4", "--out", str(tmp_path)])
     assert len(list(tmp_path.rglob("*.md"))) == 4
     generate_corpus.main(["--target", "30", "--limit", "4", "--out", str(tmp_path)])
@@ -279,7 +279,7 @@ def test_draft_main_requires_api_key(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     with pytest.raises(SystemExit) as exc:
-        draft_questions.main(["--out", str(tmp_path / "q.jsonl")])
+        draft_questions.main(["--backend", "api", "--out", str(tmp_path / "q.jsonl")])
     assert "ANTHROPIC_API_KEY" in str(exc.value)
 
 

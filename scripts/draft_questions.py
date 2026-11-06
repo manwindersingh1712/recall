@@ -28,6 +28,7 @@ from recall.ingest.chunk import chunk_document
 from recall.ingest.loader import discover, load_file
 from recall.ingest.normalize import normalize
 from recall.models import RawDocument
+from scripts.claude_cli import CLIClient, CLIError
 
 MODEL = "claude-sonnet-5-5"
 QUOTAS = {"single_fact": 20, "filter_semantic": 15, "multi_hop": 15}
@@ -132,7 +133,7 @@ def _ask(client: Any, need: Need, rejected: str | None) -> str | None:
             system=SYSTEM,
             messages=[{"role": "user", "content": prompt}],
         )
-    except anthropic.APIError:
+    except (anthropic.APIError, CLIError):
         return None
     if response.stop_reason in ("refusal", "max_tokens"):
         return None
@@ -371,9 +372,12 @@ def draft(world: dict, *, corpus_dir: Path, client: Any, out: Path) -> Path:
     return out
 
 
-def _make_client() -> Any:
-    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-        raise SystemExit("ANTHROPIC_API_KEY is not set; export it to draft questions.")
+def _make_client(backend: str = "auto") -> Any:
+    has_key = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    if backend == "cli" or (backend == "auto" and not has_key):
+        return CLIClient()
+    if not has_key:
+        raise SystemExit("ANTHROPIC_API_KEY is not set; export it or use --backend cli.")
     import anthropic
 
     return anthropic.Anthropic()
@@ -384,8 +388,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--world", type=Path, default=Path("eval/world.yaml"))
     ap.add_argument("--corpus", type=Path, default=Path("eval/corpus"))
     ap.add_argument("--out", type=Path, default=Path("eval/questions.draft.jsonl"))
+    ap.add_argument(
+        "--backend",
+        choices=["auto", "api", "cli"],
+        default="auto",
+        help="auto: API if ANTHROPIC_API_KEY is set, else the claude CLI",
+    )
     args = ap.parse_args(argv)
-    client = _make_client()
+    client = _make_client(args.backend)
     world = yaml.safe_load(args.world.read_text())
     path = draft(world, corpus_dir=args.corpus, client=client, out=args.out)
     counts = Counter(json.loads(line)["type"] for line in path.read_text().splitlines())

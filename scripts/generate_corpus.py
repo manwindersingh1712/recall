@@ -18,6 +18,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ import anthropic
 import yaml
 
 from recall.ingest.normalize import normalize
+from scripts.claude_cli import CLIClient, CLIError
 
 MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 8000  # thinking tokens count toward this; bodies are only a few hundred words
@@ -296,9 +298,12 @@ def write_doc(doc: DocSpec, client: Any, out_dir: Path) -> Path:
     return path
 
 
-def _make_client() -> Any:
-    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-        raise SystemExit("ANTHROPIC_API_KEY is not set; export it to generate the corpus.")
+def _make_client(backend: str = "auto") -> Any:
+    has_key = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    if backend == "cli" or (backend == "auto" and not has_key):
+        return CLIClient()
+    if not has_key:
+        raise SystemExit("ANTHROPIC_API_KEY is not set; export it or use --backend cli.")
     return anthropic.Anthropic()
 
 
@@ -308,6 +313,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--limit", type=int, default=None, help="write at most N new documents")
     ap.add_argument("--out", type=Path, default=Path("eval/corpus"))
     ap.add_argument("--world", type=Path, default=Path("eval/world.yaml"))
+    ap.add_argument("--workers", type=int, default=4, help="documents rendered concurrently")
+    ap.add_argument(
+        "--backend",
+        choices=["auto", "api", "cli"],
+        default="auto",
+        help="auto: API if ANTHROPIC_API_KEY is set, else the claude CLI",
+    )
     ap.add_argument("--dry-run", action="store_true", help="print the plan; no API calls")
     args = ap.parse_args(argv)
 
@@ -321,28 +333,44 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"{len(todo)} not yet written under {args.out}")
         return
 
-    client = _make_client()
+    client = _make_client(args.backend)
     failures = 0
     written = 0
-    for doc in todo:
-        if args.limit is not None and written >= args.limit:
-            break
-        try:
-            path = write_doc(doc, client, args.out)
-        except (
-            anthropic.APIError,
-            RuntimeError,
-            ValueError,
-            OSError,
-        ) as exc:  # keep going; a re-run resumes the failed docs
-            failures += 1
-            print(f"FAILED {doc.source}/{doc.source_ref}: {exc}", file=sys.stderr)
-            continue
-        written += 1
-        print(f"wrote {path}")
+    workers = max(1, args.workers)
+    pending = iter(todo)
+    inflight: dict[Future, DocSpec] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            # never start more than --limit new docs (a failure frees its slot, as before)
+            while len(inflight) < workers and (
+                args.limit is None or written + len(inflight) < args.limit
+            ):
+                doc = next(pending, None)
+                if doc is None:
+                    break
+                inflight[pool.submit(write_doc, doc, client, args.out)] = doc
+            if not inflight:
+                break
+            finished, _ = wait(inflight, return_when=FIRST_COMPLETED)
+            for fut in finished:  # logging happens only here, on the main thread
+                doc = inflight.pop(fut)
+                try:
+                    path = fut.result()
+                except (
+                    anthropic.APIError,
+                    CLIError,
+                    RuntimeError,
+                    ValueError,
+                    OSError,
+                ) as exc:  # keep going; a re-run resumes the failed docs
+                    failures += 1
+                    print(f"FAILED {doc.source}/{doc.source_ref}: {exc}", file=sys.stderr)
+                    continue
+                written += 1
+                print(f"wrote {path}")
     print(f"done: {written} written, {failures} failed, {len(jobs) - len(todo)} already present")
     if failures:
-        raise SystemExit(1)
+        raise SystemExit(1)  # the count is in the done: line above
 
 
 if __name__ == "__main__":
