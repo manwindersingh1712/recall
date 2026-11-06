@@ -5,11 +5,11 @@ import time
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import psycopg
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from recall.evaluation.metrics import ndcg_at_k, percentile, recall_at_k, reciprocal_rank
 from recall.ingest.embed import Embedder
@@ -29,8 +29,19 @@ _BLANK_ROWS = ["Hybrid + re-rank", "Hybrid + re-rank + graph", "Full (+ MMR, dec
 
 
 class Gold(BaseModel):
-    doc: str = Field(min_length=1)
+    """A fact and EVERY document that states it: a hit satisfies the item when its source_ref is
+    any of `docs` and the chunk body contains `contains`."""
+
+    docs: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
     contains: str = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_doc(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "doc" in data and "docs" not in data:
+            data = {**data, "docs": [data["doc"]]}
+            del data["doc"]
+        return data
 
 
 class Question(BaseModel):
@@ -66,7 +77,7 @@ def load_questions(path: Path) -> list[Question]:
 
 
 def _key(g: Gold) -> str:
-    return f"{g.doc}::{g.contains}"
+    return f"{g.contains}::{'|'.join(sorted(g.docs))}"
 
 
 def chunk_body(text: str, title: str | None) -> str:
@@ -82,8 +93,9 @@ def _body(h: SearchHit) -> str:
 
 def unreachable_gold(
     conn: psycopg.Connection, *, user_id: UUID, questions: list[Question]
-) -> list[tuple[str, Gold]]:
-    """(question id, gold) pairs that no live indexed chunk of the gold doc can satisfy."""
+) -> list[tuple[str, Gold, list[str]]]:
+    """(question id, gold, offending docs) for every gold item where some listed doc has no live
+    indexed chunk containing the phrase."""
     rows = conn.execute(
         "SELECT d.source_ref, d.title, c.text FROM chunks c "
         "JOIN documents d ON d.id = c.document_id "
@@ -93,12 +105,14 @@ def unreachable_gold(
     bodies: dict[str, list[str]] = defaultdict(list)
     for r in rows:
         bodies[r["source_ref"]].append(chunk_body(r["text"], r["title"]).lower())
-    return [
-        (q.id, g)
-        for q in questions
-        for g in q.gold
-        if not any(g.contains.lower() in b for b in bodies.get(g.doc, []))
-    ]
+    out = []
+    for q in questions:
+        for g in q.gold:
+            needle = g.contains.lower()
+            bad = [d for d in g.docs if not any(needle in b for b in bodies.get(d, []))]
+            if bad:
+                out.append((q.id, g, bad))
+    return out
 
 
 def label_hits(hits: list[SearchHit], gold: list[Gold]) -> list[set[str]]:
@@ -107,7 +121,7 @@ def label_hits(hits: list[SearchHit], gold: list[Gold]) -> list[set[str]]:
     for h in hits:
         body = _body(h).lower()
         labels.append(
-            {_key(g) for g in gold if h.source_ref == g.doc and g.contains.lower() in body}
+            {_key(g) for g in gold if h.source_ref in g.docs and g.contains.lower() in body}
         )
     return labels
 

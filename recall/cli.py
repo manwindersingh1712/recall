@@ -128,8 +128,8 @@ def eval_cmd(
         missing = unreachable_gold(conn, user_id=EVAL_USER_ID, questions=qs)
         if missing:
             typer.echo(f"{len(missing)}/{total_gold} gold items are unreachable:", err=True)
-            for qid, g in missing:
-                typer.echo(f"  {qid}: {g.doc}: {g.contains!r}", err=True)
+            for qid, g, bad in missing:
+                typer.echo(f"  {qid}: {', '.join(bad)}: {g.contains!r}", err=True)
             raise typer.Exit(1)
         results = run_eval(
             conn,

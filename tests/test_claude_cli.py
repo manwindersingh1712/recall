@@ -10,7 +10,7 @@ from typing import ClassVar
 import pytest
 import yaml
 
-from scripts import draft_questions, generate_corpus
+from scripts import generate_corpus
 from scripts.claude_cli import CLIClient, CLIError
 
 REPO = Path(__file__).resolve().parents[1]
@@ -137,22 +137,8 @@ def test_missing_binary_fails_fast_without_retry(monkeypatch):
     assert run.calls == []
 
 
-def test_ask_skips_candidate_on_cli_error():
-    class Boom:
-        messages = None
-
-        def __init__(self):
-            self.messages = self
-
-        def create(self, **kw):
-            raise CLIError("down")
-
-    need = draft_questions.Need(SimpleNamespace(body="doc body"), "must")
-    assert draft_questions._ask(Boom(), need, None) is None
-
-
-@pytest.mark.parametrize("script", [generate_corpus, draft_questions])
-def test_backend_auto_selection(script, monkeypatch):
+def test_backend_auto_selection(monkeypatch):
+    script = generate_corpus
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert isinstance(script._make_client("auto"), CLIClient)

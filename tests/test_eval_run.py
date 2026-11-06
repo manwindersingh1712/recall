@@ -14,6 +14,7 @@ from recall.evaluation.run import (
     label_hits,
     load_questions,
     run_eval,
+    unreachable_gold,
     write_results_md,
 )
 from recall.ingest.loader import discover
@@ -34,13 +35,13 @@ def hit(**kw) -> SearchHit:
 
 
 def test_label_hits_matches_once():
-    g = [Gold(doc="fx-1", contains="pgvector")]
+    g = [Gold(docs=["fx-1"], contains="pgvector")]
     hits = [
         hit(source_ref="fx-1", text="uses PGVECTOR"),
         hit(source_ref="fx-1", text="pgvector again"),
         hit(source_ref="fx-2", text="pgvector"),
     ]
-    assert label_hits(hits, g) == [{"fx-1::pgvector"}, {"fx-1::pgvector"}, set()]
+    assert label_hits(hits, g) == [{"pgvector::fx-1"}, {"pgvector::fx-1"}, set()]
 
 
 def test_load_questions_bad_line(tmp_path):
@@ -78,10 +79,10 @@ def test_run_eval_end_to_end(conn, embedder, tmp_path):
 
 
 def test_label_hits_multi_key_and_prefix_ignored():
-    g = [Gold(doc="fx-1", contains="alpha"), Gold(doc="fx-1", contains="beta")]
+    g = [Gold(docs=["fx-1"], contains="alpha"), Gold(docs=["fx-1"], contains="beta")]
     both = hit(title="T", text="T\n\nAlpha and beta")
     prefix_only = hit(title="alpha co", text="alpha co\n\nunrelated body")
-    assert label_hits([both, prefix_only], g) == [{"fx-1::alpha", "fx-1::beta"}, set()]
+    assert label_hits([both, prefix_only], g) == [{"alpha::fx-1", "beta::fx-1"}, set()]
 
 
 def test_run_eval_averages(monkeypatch):
@@ -90,14 +91,14 @@ def test_run_eval_averages(monkeypatch):
             id="a",
             type="single_fact",
             question="qa",
-            gold=[Gold(doc="d1", contains="x")],
+            gold=[Gold(docs=["d1"], contains="x")],
             answer="",
         ),
         Question(
             id="b",
             type="multi_hop",
             question="qb",
-            gold=[Gold(doc="d1", contains="x"), Gold(doc="d2", contains="y")],
+            gold=[Gold(docs=["d1"], contains="x"), Gold(docs=["d2"], contains="y")],
             answer="",
         ),
     ]
@@ -122,7 +123,7 @@ def test_run_eval_two_gold_in_one_chunk(monkeypatch):
         id="c",
         type="multi_hop",
         question="qc",
-        gold=[Gold(doc="d1", contains="x"), Gold(doc="d1", contains="y")],
+        gold=[Gold(docs=["d1"], contains="x"), Gold(docs=["d1"], contains="y")],
         answer="",
     )
     monkeypatch.setattr(run_mod, "search", lambda conn, **kw: [hit(source_ref="d1", text="x y")])
@@ -258,3 +259,58 @@ def test_load_questions_rejects_empty_gold_fields(tmp_path, gold):
     p.write_text(__import__("json").dumps(q) + "\n")
     with pytest.raises(ValueError, match="line 1"):
         load_questions(p)
+
+
+def test_gold_loads_old_doc_and_new_docs():
+    old = Gold.model_validate({"doc": "d1", "contains": "x"})
+    assert old.docs == ["d1"]
+    new = Gold.model_validate({"docs": ["d1", "d2"], "contains": "x"})
+    assert new.docs == ["d1", "d2"]
+    assert "doc" not in new.model_dump()
+
+
+@pytest.mark.parametrize("docs", [[], [""], ["a", ""]])
+def test_gold_rejects_empty_docs(docs):
+    with pytest.raises(ValueError):
+        Gold(docs=docs, contains="x")
+
+
+def test_label_hits_sibling_doc_counts_as_the_same_key():
+    g = [Gold(docs=["jp-1", "jp-2"], contains="30-40 LPA")]
+    hits = [
+        hit(source_ref="jp-2", text="pays 30-40 LPA"),
+        hit(source_ref="jp-9", text="pays 30-40 LPA"),
+        hit(source_ref="jp-1", text="no salary here"),
+        hit(source_ref="jp-1", text="pays 30-40 lpa"),
+    ]
+    key = "30-40 LPA::jp-1|jp-2"
+    assert label_hits(hits, g) == [{key}, set(), set(), {key}]
+
+
+def test_gold_keys_differ_by_docs_and_phrase():
+    a = Gold(docs=["d1"], contains="x")
+    b = Gold(docs=["d1", "d2"], contains="x")
+    c = Gold(docs=["d1"], contains="y")
+    (labels,) = label_hits([hit(source_ref="d1", text="x y")], [a, b, c])
+    assert len(labels) == 3
+
+
+def test_unreachable_gold_requires_every_listed_doc(conn, embedder):
+    root = Path(__file__).parent / "fixtures" / "eval" / "corpus"
+    ingest_paths(conn, discover(root), user_id=EVAL_USER, embedder=embedder, root=root)
+    q = Question(
+        id="q",
+        type="single_fact",
+        question="?",
+        gold=[
+            Gold(docs=["fx-1"], contains="47 days"),
+            Gold(docs=["fx-1", "fx-2"], contains="47 days"),
+            Gold(docs=["fx-1", "nope"], contains="47 days"),
+        ],
+        answer="",
+    )
+    missing = unreachable_gold(conn, user_id=EVAL_USER, questions=[q])
+    assert [(qid, g.docs, bad) for qid, g, bad in missing] == [
+        ("q", ["fx-1", "fx-2"], ["fx-2"]),
+        ("q", ["fx-1", "nope"], ["nope"]),
+    ]
