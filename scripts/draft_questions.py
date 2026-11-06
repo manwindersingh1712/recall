@@ -305,27 +305,14 @@ def _filter_semantic(world: dict, c: _Corpus) -> list[Candidate]:
     def rfi(r: dict) -> bool:
         return companies[r["company"]]["remote_from_india"]
 
-    statuses = ("saved", "applied", "interviewing", "rejected", "offer")
-    for status in statuses:
-        add(
-            f"Which roles with status '{status}' are at companies that allow working remotely "
-            "from India?",
-            lambda r, s=status: r["status"] == s and rfi(r),
-            policy,
-        )
-        add(
-            f"Which roles with status '{status}' are at companies that do not allow remote work "
-            "from India?",
-            lambda r, s=status: r["status"] == s and not rfi(r),
-            policy,
-        )
+    # Application status lives only in world.yaml, never in a document, so retrieval cannot
+    # filter on it; status questions belong to the Phase 2 structured-query tool.
     for skill in skills:
-        for status in statuses:
-            add(
-                f"Which '{status}' roles require {skill}?",
-                lambda r, s=skill, st=status: s in r["skills"] and r["status"] == st,
-                lambda r, s=skill: s,
-            )
+        add(
+            f"Which roles require {skill}?",
+            lambda r, s=skill: s in r["skills"],
+            lambda r, s=skill: s,
+        )
         add(
             f"Which roles requiring {skill} are at companies that allow remote work from India?",
             lambda r, s=skill: s in r["skills"] and rfi(r),

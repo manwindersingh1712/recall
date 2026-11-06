@@ -424,7 +424,7 @@ def test_filter_semantic_skips_question_when_a_hit_role_has_no_post(tmp_path):
     _write_corpus_doc(tmp_path, "job_post", "jp-r3-0", "Rust role 3.", role_id="r3")
     corpus = draft_questions._Corpus(tmp_path)
     questions = [q for q, _, _ in draft_questions._filter_semantic(world, corpus)]
-    assert "Which 'saved' roles require rust?" in questions
+    assert "Which roles require rust?" in questions
 
 
 def test_filter_semantic_skips_question_when_a_hit_role_has_a_repost(tmp_path):
