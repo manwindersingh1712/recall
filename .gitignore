@@ -20,3 +20,5 @@ eval/results/*.json
 .DS_Store
 .idea/
 .vscode/
+
+eval/questions.draft.jsonl
