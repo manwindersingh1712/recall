@@ -314,3 +314,44 @@ def test_unreachable_gold_requires_every_listed_doc(conn, embedder):
         ("q", ["fx-1", "fx-2"], ["fx-2"]),
         ("q", ["fx-1", "nope"], ["nope"]),
     ]
+
+
+def test_gold_rejects_both_doc_and_docs():
+    with pytest.raises(ValueError, match="both"):
+        Gold.model_validate({"doc": "a", "docs": ["b"], "contains": "x"})
+
+
+def test_key_is_order_independent():
+    a = Gold(docs=["d2", "d1"], contains="x")
+    b = Gold(docs=["d1", "d2"], contains="x")
+    assert run_mod._key(a) == run_mod._key(b)
+
+
+def test_results_md_question_set_and_policy_exclusion(monkeypatch):
+    qs = [
+        Question(
+            id="a",
+            type="single_fact",
+            question="qa",
+            gold=[Gold(docs=["d1"], contains="x")],
+            answer="",
+        ),
+        Question(
+            id="p",
+            type="single_fact",
+            question="qp",
+            gold=[Gold(docs=["d1", "d2", "d3"], contains="policy")],
+            answer="",
+            tags=["policy"],
+        ),
+    ]
+    fixed = {"qa": [hit(source_ref="d1", text="x")], "qp": [hit(source_ref="d9", text="no")]}
+    monkeypatch.setattr(run_mod, "search", lambda conn, **kw: fixed[kw["query"]])
+    (r,) = run_eval(None, user_id=EVAL_USER, embedder=None, questions=qs, modes=["hybrid"])
+    assert r.by_type["single_fact"]["recall_at_10"] == 0.5
+    assert r.by_type[run_mod.NO_POLICY]["recall_at_10"] == 1.0
+    text = run_mod.render_results_md(
+        [r], corpus_docs=1, n_questions=2, embed_model="m", questions=qs
+    )
+    assert "| single_fact | 2 | 2 |" in text
+    assert "(3-3 documents)" in text and "single_fact (excl. policy)" in text

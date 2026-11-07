@@ -145,5 +145,6 @@ def eval_cmd(
         n_questions=len(qs),
         embed_model=model,
         gold_reachable=(total_gold, total_gold),
+        questions=qs,
     )
     typer.echo(out.read_text())

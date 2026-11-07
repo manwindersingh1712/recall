@@ -152,12 +152,61 @@ def test_drafted_groups_are_complete_and_scoped(full, tmp_path):
         assert all(isinstance(x, Gold) and x.docs for x in q.gold)
 
 
-def test_filter_questions_scope_to_role_job_posts(full, tmp_path):
+def test_filter_skill_group_includes_every_role_doc_that_states_it(tmp_path):
+    root = tmp_path / "corpus"
+    _doc(root, "job_post", "jp-r1-0", "Needs rust daily.", role_id="r1")
+    _doc(root, "job_post", "jp-r1-1", "A generic post.", role_id="r1")
+    _doc(root, "email", "em-r1-0", "They asked about rust.", role_id="r1", person="Pat Lee")
+    _doc(root, "email", "em-r1-1", "Nothing relevant.", role_id="r1", person="Pat Lee")
+    _doc(root, "job_post", "jp-r2-0", "Needs rust too.", role_id="r2")
+    _doc(root, "job_post", "jp-r3-0", "Needs rust as well.", role_id="r3")
+    world = {
+        "companies": [
+            {"name": "Acme", "remote_policy": "Acme is remote.", "remote_from_india": False}
+        ],
+        "roles": [
+            {"id": f"r{i}", "company": "Acme", "title": f"T{i}", "skills": ["rust"], "salary": "1"}
+            for i in (1, 2, 3)
+        ],
+        "people": [],
+    }
+    c = _Corpus(root, world)
+    cands = draft_questions._filter_semantic(world, c)
+    (cand,) = [x for x in cands if x.question == "Which roles require rust?"]
+    groups = {tuple(n.docs) for n in cand.needs}
+    assert ("em-r1-0", "jp-r1-0") in groups  # role email included, doc without the skill not
+    assert ("jp-r2-0",) in groups and ("jp-r3-0",) in groups
+
+
+def test_policy_scope_is_company_wide(full, tmp_path):
     out = draft(WORLD, corpus_dir=full, out=tmp_path / "q.jsonl", allow_shortfall=True)
-    fs = [q for q in load_questions(out) if q.type == "filter_semantic"]
-    assert fs
-    for q in fs:
-        assert all(d.startswith("jp-") for g in q.gold for d in g.docs)
+    for q in load_questions(out):
+        if "policy" in q.tags:
+            assert "job post" not in q.question.lower()
+            assert any(d.startswith("em-") for g in q.gold for d in g.docs)
+            assert any(d.startswith("jp-") for g in q.gold for d in g.docs)
+
+
+def test_no_two_same_type_questions_share_a_gold_set(full, tmp_path):
+    out = draft(WORLD, corpus_dir=full, out=tmp_path / "q.jsonl", allow_shortfall=True)
+    seen = set()
+    for q in load_questions(out):
+        key = (q.type, draft_questions._gold_set(q.gold))
+        assert key not in seen
+        seen.add(key)
+
+
+def test_single_fact_is_spread_across_companies(full, tmp_path):
+    out = draft(WORLD, corpus_dir=full, out=tmp_path / "q.jsonl", allow_shortfall=True)
+    sf = [q for q in load_questions(out) if q.type == "single_fact"]
+    companies = {d.split("-")[1] for q in sf for g in q.gold for d in g.docs}
+    assert len(companies) >= 8  # role ids stand in; far more than the first few roles
+
+
+def test_round_robin_spread_across_companies_then_roles():
+    mk = lambda co, role, n: draft_questions.Candidate(n, "", [], (co, role))
+    cands = [mk("A", "a1", "1"), mk("A", "a1", "2"), mk("A", "a2", "3"), mk("B", "b1", "4")]
+    assert [x.question for x in draft_questions._spread(cands)] == ["1", "4", "3", "2"]
 
 
 def test_ambiguous_skills_are_skipped():
@@ -176,7 +225,7 @@ def test_candidate_with_empty_group_is_dropped(tmp_path):
     }
     c = _Corpus(_tiny(tmp_path), world)
     cands = draft_questions._single_fact(world, c)
-    salary_q = {q: needs for q, _, needs in cands if "salary" in q}
+    salary_q = {x.question: x.needs for x in cands if "salary" in x.question}
     assert salary_q["What salary range is listed for the Ops role at Acme?"][0].docs == ()
     got = draft_questions._realise(cands, "single_fact", "sf", allow_shortfall=True)
     texts = [q.question for q in got]
@@ -188,18 +237,3 @@ def test_shortfall_raises_without_flag(tmp_path):
     with pytest.raises(ValueError, match="questions from"):
         draft(WORLD, corpus_dir=_tiny(tmp_path), out=tmp_path / "q.jsonl")
     assert QUOTAS == {"single_fact": 20, "filter_semantic": 15, "multi_hop": 15}
-
-
-def test_main_flags(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake(world, **kw):
-        seen.update(kw)
-        kw["out"].write_text('{"type": "single_fact"}\n')
-        return kw["out"]
-
-    monkeypatch.setattr(draft_questions, "draft", fake)
-    draft_questions.main(["--out", str(tmp_path / "q.jsonl"), "--allow-shortfall"])
-    assert seen["allow_shortfall"] is True
-    with pytest.raises(SystemExit):
-        draft_questions.main(["--backend", "cli"])

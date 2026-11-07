@@ -18,10 +18,11 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
-from recall.evaluation.run import Gold, Question, chunk_body
+from recall.evaluation.run import Gold, Question, chunk_body, distinct_gold
 from recall.ingest.chunk import chunk_document
 from recall.ingest.loader import discover, load_file
 from recall.ingest.normalize import normalize
@@ -102,7 +103,30 @@ def _ref(d: RawDocument) -> str:
     return d.source_ref
 
 
-Candidate = tuple[str, str, list[Need]]  # question, answer, gold needs
+class Candidate(NamedTuple):
+    question: str
+    answer: str
+    needs: list[Need]
+    spread: tuple[str, str] = ("", "")  # (company, role) used to spread the quota
+    tags: tuple[str, ...] = ()
+
+
+def _round_robin[T](groups: Sequence[Sequence[T]]) -> list[T]:
+    out: list[T] = []
+    for i in range(max(map(len, groups), default=0)):
+        out.extend(g[i] for g in groups if i < len(g))
+    return out
+
+
+def _spread(cands: list[Candidate], shift: int = 0) -> list[Candidate]:
+    """Round-robin across companies (starting `shift` companies in, so parallel pools do not all
+    draw the same first companies), and within a company across roles."""
+    companies: dict[str, dict[str, list[Candidate]]] = {}
+    for cand in cands:
+        companies.setdefault(cand.spread[0], {}).setdefault(cand.spread[1], []).append(cand)
+    groups = [_round_robin(list(roles.values())) for roles in companies.values()]
+    k = shift % len(groups) if groups else 0
+    return _round_robin(groups[k:] + groups[:k])
 
 
 def _unique_roles(world: dict) -> list[dict]:
@@ -128,37 +152,51 @@ def _interviewer(c: _Corpus, r: dict, name: str) -> Need:
     return Need(c.stating(name, sources=["interview"], role_id=r["id"]), name)
 
 
-def _post_fact(c: _Corpus, r: dict, fact: str) -> Need:
-    """Fact stated in the role's own job post(s): the strict scope of the filter questions."""
-    return Need(c.stating(fact, sources=["job_post"], role_id=r["id"]), fact)
+def _role_fact(c: _Corpus, r: dict, fact: str) -> Need:
+    """Fact stated in ANY doc of the role (job post, email, interview, note)."""
+    return Need(c.stating(fact, role_id=r["id"]), fact)
+
+
+def _post_states(c: _Corpus, r: dict, fact: str) -> bool:
+    return bool(c.stating(fact, sources=["job_post"], role_id=r["id"]))
 
 
 def _single_fact(world: dict, c: _Corpus) -> list[Candidate]:
-    posts, emails, interviews = [], [], []
+    sal, rec, iv, pol = [], [], [], []
     for r in _unique_roles(world):
-        where = f"the {r['title']} role at {r['company']}"
-        posts.append((f"What salary range is listed for {where}?", r["salary"], [_salary(c, r)]))
-        posts.append(
-            (
-                f"What does the job post for {where} say about remote work?",
-                (n := _company_policy(world, c, r["company"])).contains,
+        co = r["company"]
+        where = f"the {r['title']} role at {co}"
+        sp = (co, r["id"])
+        sal.append(
+            Candidate(f"What salary range is listed for {where}?", r["salary"], [_salary(c, r)], sp)
+        )
+        n = _company_policy(world, c, co)
+        pol.append(
+            Candidate(
+                f"What does {co}'s hiring material say about remote work from India?",
+                n.contains,
                 [n],
+                sp,
+                ("policy",),
             )
         )
         if len(who := c.persons("email", r["id"])) == 1:
-            emails.append(
-                (f"Which recruiter emailed me about {where}?", who[0], [_recruiter(c, who[0])])
+            rec.append(
+                Candidate(
+                    f"Which recruiter emailed me about {where}?",
+                    who[0],
+                    [_recruiter(c, who[0])],
+                    sp,
+                )
             )
         if len(who := c.persons("interview", r["id"])) == 1:
-            interviews.append(
-                (f"Who interviewed me for {where}?", who[0], [_interviewer(c, r, who[0])])
+            iv.append(
+                Candidate(
+                    f"Who interviewed me for {where}?", who[0], [_interviewer(c, r, who[0])], sp
+                )
             )
-    # interleave so the first 20 mix fact kinds
-    out: list[Candidate] = []
-    pools = [posts[0::2], emails, interviews, posts[1::2]]
-    for i in range(max(map(len, pools), default=0)):
-        out.extend(p[i] for p in pools if i < len(p))
-    return out
+    # spread each fact kind over companies, then interleave the kinds
+    return _round_robin([_spread(sal), _spread(rec, 3), _spread(iv, 6), _spread(pol, 9)])
 
 
 def _ambiguous_skills(world: dict) -> set[str]:
@@ -179,16 +217,22 @@ def _filter_semantic(world: dict, c: _Corpus) -> list[Candidate]:
         hits = [r for r in roles if pred(r)]
         if not 2 <= len(hits) <= MAX_FILTER_GOLD:
             return
-        needs = [_post_fact(c, r, f) for r in hits for f in facts(r)]
+        needs = [
+            # remote policy is company-wide; skills are role-wide (any doc of the role)
+            Need(c.stating(f, company=r["company"]), f) if f == policy(r) else _role_fact(c, r, f)
+            for r in hits
+            for f in facts(r)
+        ]
         # a hit role whose post does not state a fact would make the gold set partial
         if any(not n.docs for n in needs):
             return
         # a non-hit role whose post states every fact would make the world.yaml answer wrong
         if any(
-            all(_post_fact(c, r, f).docs for f in facts(r)) for r in world["roles"] if r not in hits
+            all(_post_states(c, r, f) for f in facts(r)) for r in world["roles"] if r not in hits
         ):
             return
-        cands.append((label, "; ".join(f"{r['title']} at {r['company']}" for r in hits), needs))
+        answer = "; ".join(f"{r['title']} at {r['company']}" for r in hits)
+        cands.append(Candidate(label, answer, needs, (hits[0]["company"], hits[0]["id"])))
 
     def policy(r: dict) -> str:
         return companies[r["company"]]["remote_policy"]
@@ -216,7 +260,7 @@ def _filter_semantic(world: dict, c: _Corpus) -> list[Candidate]:
                 lambda r, a=first, b=second: a in r["skills"] and b in r["skills"],
                 lambda r, a=first, b=second: [a, b],
             )
-    return cands
+    return _spread(cands)
 
 
 def _multi_hop(world: dict, c: _Corpus) -> list[Candidate]:
@@ -236,7 +280,9 @@ def _multi_hop(world: dict, c: _Corpus) -> list[Candidate]:
                 f"Who is the recruiter at the company where {who[0]} interviewed me "
                 f"for the {r['title']} role?"
             )
-            p1.append((q, rec, [_interviewer(c, r, who[0]), _recruiter(c, rec)]))
+            p1.append(
+                Candidate(q, rec, [_interviewer(c, r, who[0]), _recruiter(c, rec)], (co, r["id"]))
+            )
         policy = _company_policy(world, c, co)
         yes = (
             "Yes"
@@ -244,21 +290,23 @@ def _multi_hop(world: dict, c: _Corpus) -> list[Candidate]:
             else "No"
         )
         p2.append(
-            (
+            Candidate(
                 f"Does the company that recruiter {rec} works for allow remote work from India?",
                 f"{yes}. {policy.contains}",
                 [_recruiter(c, rec), policy],
+                (co, r["id"]),
             )
         )
         q = (
             f"What salary range is listed for the {r['title']} role at the "
             f"company where recruiter {rec} works?"
         )
-        p3.append((q, r["salary"], [_recruiter(c, rec), _salary(c, r)]))
-    out: list[Candidate] = []
-    for i in range(max(map(len, (p1, p2, p3)), default=0)):
-        out.extend(p[i] for p in (p1, p2, p3) if i < len(p))
-    return out
+        p3.append(Candidate(q, r["salary"], [_recruiter(c, rec), _salary(c, r)], (co, r["id"])))
+    return _round_robin([_spread(p1), _spread(p2), _spread(p3)])
+
+
+def _gold_set(gold: list[Gold]) -> frozenset[tuple[frozenset[str], str]]:
+    return frozenset((frozenset(g.docs), g.contains) for g in gold)
 
 
 def _realise(
@@ -267,24 +315,30 @@ def _realise(
     quota = QUOTAS[qtype]
     out: list[Question] = []
     seen: set[str] = set()
-    for question, answer, needs in cands:
+    seen_gold: set[frozenset] = set()
+    for cand in cands:
         if len(out) == quota:
             break
-        if question in seen or any(not n.docs for n in needs):
+        if cand.question in seen or any(not n.docs for n in cand.needs):
             continue
-        seen.add(question)
         gold = list(
             {
-                (n.contains, n.docs): Gold(docs=list(n.docs), contains=n.contains) for n in needs
+                (n.contains, n.docs): Gold(docs=list(n.docs), contains=n.contains)
+                for n in cand.needs
             }.values()
         )
+        if _gold_set(gold) in seen_gold:  # same evidence as an earlier question
+            continue
+        seen.add(cand.question)
+        seen_gold.add(_gold_set(gold))
         out.append(
             Question(
                 id=f"{prefix}-{len(out) + 1:02d}",
                 type=qtype,
-                question=question,
+                question=cand.question,
                 gold=gold,
-                answer=answer,
+                answer=cand.answer,
+                tags=list(cand.tags),
             )
         )
     if len(out) < quota and not allow_shortfall:
@@ -307,6 +361,7 @@ def draft(world: dict, *, corpus_dir: Path, out: Path, allow_shortfall: bool = F
         got = _realise(build(world, corpus), qtype, prefix, allow_shortfall)
         short[qtype] = len(got)
         questions += got
+        print(f"{qtype}: {len(got)} questions / {distinct_gold(got)} distinct gold items")
     if any(n < QUOTAS[t] for t, n in short.items()):
         for qtype, n in short.items():
             print(f"{qtype}: {n}/{QUOTAS[qtype]} drafted", file=sys.stderr)

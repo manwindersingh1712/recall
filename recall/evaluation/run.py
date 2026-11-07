@@ -25,6 +25,7 @@ _MODE_LABELS: dict[str, str] = {
     "keyword": "Keyword only",
     "hybrid": "Hybrid (RRF)",
 }
+NO_POLICY = "single_fact (excl. policy)"
 _BLANK_ROWS = ["Hybrid + re-rank", "Hybrid + re-rank + graph", "Full (+ MMR, decay)"]
 
 
@@ -38,7 +39,9 @@ class Gold(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _legacy_doc(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "doc" in data and "docs" not in data:
+        if isinstance(data, dict) and "doc" in data:
+            if "docs" in data:
+                raise ValueError("gold has both 'doc' and 'docs'; use only 'docs'")
             data = {**data, "docs": [data["doc"]]}
             del data["doc"]
         return data
@@ -50,6 +53,7 @@ class Question(BaseModel):
     question: str
     gold: list[Gold] = Field(min_length=1)
     answer: str
+    tags: list[str] = Field(default_factory=list)  # "policy": satisfied by company-wide docs
 
 
 class ModeResult(BaseModel):
@@ -59,7 +63,7 @@ class ModeResult(BaseModel):
     ndcg_at_10: float
     p95_ms: float
     cost_per_query_usd: float
-    by_type: dict[QuestionType, dict[str, float]]
+    by_type: dict[str, dict[str, float]]
 
 
 def load_questions(path: Path) -> list[Question]:
@@ -141,6 +145,7 @@ def run_eval(
 ) -> list[ModeResult]:
     if not questions:
         raise ValueError("run_eval needs at least one question")
+    has_policy = any("policy" in q.tags for q in questions)
     results = []
     for mode in modes:
         scores: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
@@ -164,13 +169,15 @@ def run_eval(
             )
             scores["all"].append(row)
             scores[q.type].append(row)
-        by_type: dict[QuestionType, dict[str, float]] = {
+            if has_policy and q.type == "single_fact" and "policy" not in q.tags:
+                scores[NO_POLICY].append(row)
+        by_type: dict[str, dict[str, float]] = {
             t: {
                 "recall_at_10": _mean([r[0] for r in scores[t]]),
                 "mrr": _mean([r[1] for r in scores[t]]),
                 "n": float(len(scores[t])),
             }
-            for t in _TYPES
+            for t in [*_TYPES, NO_POLICY]
             if scores[t]
         }
         allrows = scores["all"]
@@ -195,6 +202,7 @@ def render_results_md(
     n_questions: int,
     embed_model: str,
     gold_reachable: tuple[int, int] | None = None,
+    questions: list[Question] | None = None,
 ) -> str:
     by_mode = {r.mode: r for r in results}
     lines = [
@@ -245,7 +253,38 @@ def render_results_md(
                 f"| {_MODE_LABELS[r.mode]} | {t} | {int(m['n'])} | "
                 f"{m['recall_at_10']:.3f} | {m['mrr']:.3f} |"
             )
+    if questions:
+        lines += ["", *question_set_lines(questions)]
     return "\n".join(lines) + "\n"
+
+
+def distinct_gold(questions: list[Question]) -> int:
+    return len({(frozenset(g.docs), g.contains) for q in questions for g in q.gold})
+
+
+def question_set_lines(questions: list[Question]) -> list[str]:
+    lines = [
+        "## Question set",
+        "",
+        "| Type | Questions | Distinct gold items |",
+        "| --- | --- | --- |",
+    ]
+    for t in _TYPES:
+        qs = [q for q in questions if q.type == t]
+        if qs:
+            lines.append(f"| {t} | {len(qs)} | {distinct_gold(qs)} |")
+    policy = [g for q in questions if "policy" in q.tags for g in q.gold]
+    if policy:
+        sizes = [len(g.docs) for g in policy]
+        lines += [
+            "",
+            (
+                "Remote-policy items are satisfied by any chunk of any document of that company "
+                f"stating the sentence ({min(sizes)}-{max(sizes)} documents); single_fact is also "
+                "reported excluding policy questions."
+            ),
+        ]
+    return lines
 
 
 def write_results_md(
@@ -256,6 +295,7 @@ def write_results_md(
     n_questions: int,
     embed_model: str,
     gold_reachable: tuple[int, int] | None = None,
+    questions: list[Question] | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -265,5 +305,6 @@ def write_results_md(
             n_questions=n_questions,
             embed_model=embed_model,
             gold_reachable=gold_reachable,
+            questions=questions,
         )
     )
